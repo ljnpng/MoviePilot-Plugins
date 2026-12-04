@@ -17,7 +17,7 @@ prepare_backend()
 
 import app.plugins
 
-app.plugins.__path__.insert(0, str(Path(__file__).resolve().parents[3] / "plugins"))
+app.plugins.__path__.insert(0, str(Path(__file__).resolve().parents[3] / "plugins.v2"))
 
 
 @pytest.fixture(autouse=True)

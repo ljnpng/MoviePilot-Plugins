@@ -8,9 +8,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.plugins.autosubv2 import AutoSubv2, TaskItem, TaskSource, TaskStatus
-from app.plugins.autosubv2.ffmpeg import Ffmpeg
-from app.plugins.autosubv2.subtitle_output import publish_subtitle
+from app.plugins.ssdsubtitletranslate import SsdSubtitleTranslate, TaskItem, TaskSource, TaskStatus
+from app.plugins.ssdsubtitletranslate.ffmpeg import Ffmpeg
+from app.plugins.ssdsubtitletranslate.subtitle_output import publish_subtitle
 
 
 @pytest.fixture
@@ -24,7 +24,7 @@ def scenario(tmp_path):
     source.write_bytes(b"source video")
     target.write_bytes(b"library video")
     saved = {}
-    plugin = object.__new__(AutoSubv2)
+    plugin = object.__new__(SsdSubtitleTranslate)
     plugin._tasks = {}
     plugin._task_queue = queue.Queue()
     plugin._current_processing_task = None
@@ -131,7 +131,7 @@ def test_existing_external_subtitle_is_read_before_its_library_copy(scenario, mo
         return original_open(path, mode, *args, **kwargs)
 
     monkeypatch.setattr(Path, "open", guard_video_read)
-    status = scenario.plugin._AutoSubv2__process_autosub(str(scenario.source), str(scenario.target))
+    status = scenario.plugin._SsdSubtitleTranslate__process_autosub(str(scenario.source), str(scenario.target))
     assert status == TaskStatus.COMPLETED
     assert all(call.args == (str(scenario.source),) for call in metadata.call_args_list)
     assert metadata.call_count == 2
@@ -159,8 +159,8 @@ def test_audio_extraction_also_reads_only_ssd_video(scenario, monkeypatch, tmp_p
         return True, "en"
 
     scenario.plugin._enable_asr = True
-    scenario.plugin._AutoSubv2__do_speech_recognition = recognize
-    status = scenario.plugin._AutoSubv2__process_autosub(str(scenario.source), str(scenario.target))
+    scenario.plugin._SsdSubtitleTranslate__do_speech_recognition = recognize
+    status = scenario.plugin._SsdSubtitleTranslate__process_autosub(str(scenario.source), str(scenario.target))
     assert status == TaskStatus.COMPLETED
     assert extracted.call_args.args[0] == str(scenario.source)
     assert all(call.args == (str(scenario.source),) for call in metadata.call_args_list)
@@ -170,7 +170,7 @@ def test_audio_extraction_also_reads_only_ssd_video(scenario, monkeypatch, tmp_p
 def test_missing_ssd_file_never_falls_back_to_hdd(scenario, monkeypatch):
     scenario.source.unlink()
     metadata = mock_metadata(monkeypatch)
-    status = scenario.plugin._AutoSubv2__process_autosub(str(scenario.source), str(scenario.target))
+    status = scenario.plugin._SsdSubtitleTranslate__process_autosub(str(scenario.source), str(scenario.target))
     assert status == TaskStatus.FAILED
     metadata.assert_not_called()
     scenario.plugin._openai.translate_to_zh.assert_not_called()
@@ -179,7 +179,7 @@ def test_missing_ssd_file_never_falls_back_to_hdd(scenario, monkeypatch):
 def test_existing_chinese_subtitle_skips_translation(scenario, monkeypatch):
     scenario.source.with_suffix(".zh.srt").write_text("已有中文字幕")
     metadata = mock_metadata(monkeypatch)
-    status = scenario.plugin._AutoSubv2__process_autosub(str(scenario.source), str(scenario.target))
+    status = scenario.plugin._SsdSubtitleTranslate__process_autosub(str(scenario.source), str(scenario.target))
     assert status == TaskStatus.IGNORED
     metadata.assert_not_called()
     scenario.plugin._openai.translate_to_zh.assert_not_called()
@@ -188,7 +188,7 @@ def test_existing_chinese_subtitle_skips_translation(scenario, monkeypatch):
 def test_manual_processing_uses_successful_copy_history(scenario, monkeypatch):
     history = SimpleNamespace(status=True, mode="copy", src_storage="local", dest_storage="local", dest=str(scenario.target))
     lookup = Mock(return_value=history)
-    monkeypatch.setattr("app.plugins.autosubv2.TransferHistoryOper", lambda: SimpleNamespace(get_by_src=lookup))
+    monkeypatch.setattr("app.plugins.ssdsubtitletranslate.TransferHistoryOper", lambda: SimpleNamespace(get_by_src=lookup))
     scenario.plugin._listen_transfer_event = False
     scenario.plugin._run_at_once([str(scenario.source)])
     task = scenario.plugin._task_queue.get_nowait()
@@ -198,7 +198,7 @@ def test_manual_processing_uses_successful_copy_history(scenario, monkeypatch):
 
 
 def test_manual_processing_without_copy_history_is_skipped(scenario, monkeypatch):
-    monkeypatch.setattr("app.plugins.autosubv2.TransferHistoryOper", lambda: SimpleNamespace(get_by_src=lambda *args, **kwargs: None))
+    monkeypatch.setattr("app.plugins.ssdsubtitletranslate.TransferHistoryOper", lambda: SimpleNamespace(get_by_src=lambda *args, **kwargs: None))
     scenario.plugin._run_at_once([str(scenario.source)])
     assert scenario.plugin._task_queue.empty()
 
@@ -208,11 +208,11 @@ def test_conflicting_subtitle_is_preserved_and_manual_retry_reuses_translation(s
     output.write_text("你好\nHello")
     destination = scenario.target.with_suffix(".zh.机翻.srt")
     destination.write_text("existing subtitle")
-    status = scenario.plugin._AutoSubv2__process_autosub(str(scenario.source), str(scenario.target))
+    status = scenario.plugin._SsdSubtitleTranslate__process_autosub(str(scenario.source), str(scenario.target))
     assert status == TaskStatus.FAILED
     assert destination.read_text() == "existing subtitle"
     destination.unlink()
-    status = scenario.plugin._AutoSubv2__process_autosub(str(scenario.source), str(scenario.target))
+    status = scenario.plugin._SsdSubtitleTranslate__process_autosub(str(scenario.source), str(scenario.target))
     assert status == TaskStatus.COMPLETED
     assert destination.read_text() == output.read_text()
     scenario.plugin._openai.translate_to_zh.assert_not_called()
@@ -221,9 +221,9 @@ def test_conflicting_subtitle_is_preserved_and_manual_retry_reuses_translation(s
 def test_raw_generation_publishes_original_language_subtitle(scenario, monkeypatch):
     scenario.plugin._translate_zh = False
     generated = english_subtitle(scenario)
-    scenario.plugin._AutoSubv2__target_subtitle_exists = Mock(return_value=False)
-    scenario.plugin._AutoSubv2__generate_subtitle = Mock(return_value=(True, "en", generated))
-    assert scenario.plugin._AutoSubv2__process_autosub(str(scenario.source), str(scenario.target)) == TaskStatus.COMPLETED
+    scenario.plugin._SsdSubtitleTranslate__target_subtitle_exists = Mock(return_value=False)
+    scenario.plugin._SsdSubtitleTranslate__generate_subtitle = Mock(return_value=(True, "en", generated))
+    assert scenario.plugin._SsdSubtitleTranslate__process_autosub(str(scenario.source), str(scenario.target)) == TaskStatus.COMPLETED
     assert scenario.target.with_suffix(".en.srt").read_bytes() == generated.read_bytes()
 
 
