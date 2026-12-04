@@ -17,15 +17,15 @@ import queue
 import threading
 from uuid import uuid4
 from app.core.config import settings
-from app.core.context import MediaInfo
+from app.db.transferhistory_oper import TransferHistoryOper
 from app.core.event import eventmanager, Event as MPEvent
-from app.schemas import TransferInfo
 from app.schemas.types import NotificationType, EventType
 from app.log import logger
 from app.plugins import _PluginBase
 from app.utils.system import SystemUtils
-from plugins.autosubv2.ffmpeg import Ffmpeg
-from plugins.autosubv2.translate.openai_translate import OpenAi
+from app.plugins.autosubv2.download_workflow import DownloadWorkflow
+from app.plugins.autosubv2.ffmpeg import Ffmpeg
+from app.plugins.autosubv2.translate.openai_translate import OpenAi
 
 
 class UserInterruptException(Exception):
@@ -60,13 +60,13 @@ class AutoSubv2(_PluginBase):
     # 插件名称
     plugin_name = "AI字幕自动生成(v2)"
     # 插件描述
-    plugin_desc = "使用whisper自动生成视频文件字幕,使用大模型翻译字幕成中文。"
+    plugin_desc = "下载完成后从下载目录生成双语字幕，按copy整理记录单独投放到媒体库。"
     # 插件图标
     plugin_icon = "autosubtitles.jpeg"
     # 主题色
     plugin_color = "#2C4F7E"
     # 插件版本
-    plugin_version = "2.5.1"
+    plugin_version = "2.6.0"
     # 插件作者
     plugin_author = "TimoYoung"
     # 作者主页
@@ -87,7 +87,8 @@ class AutoSubv2(_PluginBase):
     _event = Event()
     _enabled = None
     _clear_history = None
-    _listen_transfer_event = None
+    _listen_download_complete = False
+    _workflow = None
     _send_notify = None
     _translate_preference = None
     _run_now = None
@@ -110,13 +111,24 @@ class AutoSubv2(_PluginBase):
         # 如果没有配置信息， 则不处理
         if not config:
             return
+        self.stop_service()
         self._tasks = self.load_tasks()
         self._enabled = config.get('enabled', False)
         self._clear_history = config.get('clear_history', False)
-        self._listen_transfer_event = config.get('listen_transfer_event', True)
+        self._listen_download_complete = config.get('listen_download_complete', False)
+        self._workflow = DownloadWorkflow(
+            state=self.get_data("download_workflow"),
+            save=lambda state: self.save_data("download_workflow", state),
+            enqueue=lambda source, manual: self.add_task(source, TaskSource.MANUAL if manual else TaskSource.EVENT),
+            history_lookup=lambda source: TransferHistoryOper().get_by_src(source, storage="local"),
+            download_roots=config.get("download_roots", "/downloads").splitlines(),
+            media_roots=config.get("media_roots", "/media").splitlines(),
+            extensions=settings.RMT_MEDIAEXT,
+            file_lookup=lambda download_hash, downloader: self.chain.torrent_files(download_hash, downloader),
+        )
         self._run_now = config.get('run_now')
         if self._run_now:
-            self._path_list = list(set(config.get('path_list').split('\n')))
+            self._path_list = list(dict.fromkeys(config.get('path_list', '').splitlines()))
         self._send_notify = config.get('send_notify', False)
         self._file_size = int(config.get('file_size')) if config.get('file_size') else 10
         # 字幕生成设置
@@ -179,6 +191,10 @@ class AutoSubv2(_PluginBase):
                 self._consumer_thread.start()
                 logger.info("任务队列和消费者线程已启动")
                 self._running = True
+
+            self._workflow.resume()
+            if self._listen_download_complete:
+                self.check_completed_downloads()
 
             if self._run_now:
                 config['run_now'] = False
@@ -274,6 +290,8 @@ class AutoSubv2(_PluginBase):
                 self._tasks[task.task_id] = task
                 self.save_tasks()
                 task.status = self.__process_autosub(task.video_file)
+                if not self._event.is_set():
+                    self._workflow.finished(task.video_file, task.status.value)
                 task.complete_time = datetime.now()
                 self._tasks[task.task_id] = task
                 self.save_tasks()
@@ -287,27 +305,35 @@ class AutoSubv2(_PluginBase):
                 self._current_processing_task = None
         logger.info("消费线程已退出")
 
-    # 监听媒体入库事件，每个事件触发一次自动字幕任务
     @eventmanager.register(EventType.TransferComplete)
     def on_transfer_complete(self, event: MPEvent):
-        """监听媒体入库事件"""
-        if not self._listen_transfer_event:
-            return
-        item = event.event_data
-        item_media: MediaInfo = item.get("mediainfo")
-        logger.info(f"监听到媒体入库事件：{item_media.title}")
-        origin_lang = item_media.original_language
-        prefer_langs = ['zh', 'chi', 'zh-CN', 'chs', 'zhs', 'zh-Hans', 'zhong', 'simp', 'cn']
-        if origin_lang in prefer_langs:
-            logger.info(f"媒体原始语言为中文，跳过处理")
-            return
+        """视频整理完成只重试字幕投放，不从媒体库读取视频。"""
+        if self._running and self._workflow:
+            self._workflow.reconcile()
 
-        item_transfer: TransferInfo = item.get("transferinfo")
-        item_file_list = item_transfer.file_list_new
+    def check_completed_downloads(self):
+        if not self._running or not self._workflow:
+            return
+        try:
+            if self._listen_download_complete:
+                # 不使用 TRANSFER 过滤，避免已被主程序标记“已整理”的种子漏检。
+                torrents = self.chain.list_torrents()
+                self._workflow.poll(torrents)
+            else:
+                self._workflow.reconcile()
+        except Exception:
+            logger.error(f"检查下载完成或投放字幕失败：{traceback.format_exc()}")
 
-        for file_path in item_file_list:
-            if os.path.splitext(file_path)[-1].lower() in settings.RMT_MEDIAEXT:
-                self.add_task(file_path, TaskSource.EVENT)
+    def get_service(self) -> List[Dict[str, Any]]:
+        if not self._running:
+            return []
+        return [{
+            "id": "AutoSubDownloadComplete",
+            "name": "AI字幕下载完成检查与字幕投放",
+            "trigger": "interval",
+            "func": self.check_completed_downloads,
+            "kwargs": {"seconds": 30},
+        }]
 
     def _run_at_once(self, path_list: List[str]):
         # 依次处理每个目录
@@ -317,9 +343,9 @@ class AutoSubv2(_PluginBase):
                 continue
             if os.path.isdir(path):
                 for video_file in self.__get_library_files(path):
-                    self.add_task(video_file, TaskSource.MANUAL)
+                    self._workflow.register_manual(video_file)
             elif os.path.splitext(path)[-1].lower() in settings.RMT_MEDIAEXT:
-                self.add_task(path, TaskSource.MANUAL)
+                self._workflow.register_manual(path)
 
     def __check_asr(self):
         if not self._faster_whisper_model_path or not self._faster_whisper_model:
@@ -338,15 +364,13 @@ class AutoSubv2(_PluginBase):
     def __process_autosub(self, video_file) -> TaskStatus:
         if not video_file:
             return TaskStatus.FAILED
-        # 如果文件大小小于指定大小， 则不处理
-        if os.path.getsize(video_file) < self._file_size * 1024 * 1024:
-            return TaskStatus.IGNORED
-
         start_time = time.time()
         file_path, file_ext = os.path.splitext(video_file)
         file_name = os.path.basename(video_file)
 
         try:
+            if os.path.getsize(video_file) < self._file_size * 1024 * 1024:
+                return TaskStatus.IGNORED
             logger.info(f"开始处理文件：{video_file} ...")
             # 判断目的字幕（和内嵌）是否已存在
             if self.__target_subtitle_exists(video_file):
@@ -365,6 +389,9 @@ class AutoSubv2(_PluginBase):
                 logger.info(f"开始翻译字幕为中文 ...")
                 self.__translate_zh_subtitle(lang, gen_sub_path, f"{file_path}.zh.机翻.srt")
                 logger.info(f"翻译字幕完成：{file_name}.zh.机翻.srt")
+
+            output = f"{file_path}.zh.机翻.srt" if self._translate_zh else gen_sub_path
+            self._workflow.generated(video_file, [output])
 
             end_time = time.time()
             message = f" 媒体: {file_name}\n 处理完成\n 字幕原始语言: {lang}\n "
@@ -632,8 +659,16 @@ class AutoSubv2(_PluginBase):
         :param srt_data: 字幕数据
         :return:
         """
-        with open(file_path, 'w', encoding="utf8") as f:
-            f.write(srt.compose(srt_data))
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf8", dir=Path(file_path).parent,
+                                             prefix=".autosub-", suffix=".tmp", delete=False) as stream:
+                temporary = stream.name
+                stream.write(srt.compose(srt_data))
+            os.replace(temporary, file_path)
+        finally:
+            if temporary and os.path.exists(temporary):
+                os.remove(temporary)
 
     def __merge_srt(self, subtitle_data):
         """
@@ -1094,9 +1129,9 @@ class AutoSubv2(_PluginBase):
                                     {
                                         'component': 'VSwitch',
                                         'props': {
-                                            'model': 'listen_transfer_event',
-                                            'label': '媒体入库自动执行',
-                                            'hint': '监听媒体入库事件，自动执行字幕生成'
+                                            'model': 'listen_download_complete',
+                                            'label': '下载完成自动执行',
+                                            'hint': '每30秒检查下载进度，从下载目录生成字幕；首次启用跳过已完成的存量种子'
                                         }
                                     }
                                 ]
@@ -1119,6 +1154,37 @@ class AutoSubv2(_PluginBase):
                     },
                     {
                         'component': 'VRow',
+                        'content': [
+                            {
+                                'component': 'VCol',
+                                'props': {'cols': 12, 'md': 6},
+                                'content': [{
+                                    'component': 'VTextarea',
+                                    'props': {
+                                        'model': 'download_roots',
+                                        'label': '下载目录',
+                                        'hint': '容器内绝对路径，每行一个；仅从这些目录读取视频和字幕',
+                                        'rows': 2,
+                                    },
+                                }],
+                            },
+                            {
+                                'component': 'VCol',
+                                'props': {'cols': 12, 'md': 6},
+                                'content': [{
+                                    'component': 'VTextarea',
+                                    'props': {
+                                        'model': 'media_roots',
+                                        'label': '媒体库目录',
+                                        'hint': '容器内绝对路径，每行一个；字幕只投放到这些目录',
+                                        'rows': 2,
+                                    },
+                                }],
+                            },
+                        ],
+                    },
+                    {
+                        'component': 'VRow',
                         'props': {'v-show': 'run_now'},
                         'content': [
                             {
@@ -1131,7 +1197,7 @@ class AutoSubv2(_PluginBase):
                                             'model': 'path_list',
                                             'label': '媒体路径',
                                             'rows': 3,
-                                            'placeholder': '绝对路径，每行一个。支持文件和文件夹'
+                                            'placeholder': '下载目录内的绝对路径，每行一个。支持文件和文件夹'
                                         }
                                     }
                                 ]
@@ -1537,7 +1603,9 @@ class AutoSubv2(_PluginBase):
             "enabled": False,
             "clear_history": False,
             "send_notify": False,
-            "listen_transfer_event": True,
+            "listen_download_complete": False,
+            "download_roots": "/downloads",
+            "media_roots": "/media",
             "run_now": False,
             "path_list": "",
             "file_size": "10",
@@ -1620,7 +1688,27 @@ class AutoSubv2(_PluginBase):
                 ],
             })
 
+        delivery_rows = []
+        delivery_status = {
+            "pending": "等待生成", "queued": "已加入生成队列", "generated": "等待投放",
+            "delivered": "已投放", "skipped": "已跳过", "failed": "生成失败",
+        }
+        if self._workflow:
+            with self._workflow.lock:
+                for source, job in self._workflow.state["jobs"].items():
+                    delivery_rows.append({"component": "tr", "content": [
+                        {"component": "td", "text": source},
+                        {"component": "td", "text": delivery_status[job["status"]]},
+                        {"component": "td", "text": job["error"] or "\n".join(job["destinations"])},
+                    ]})
+
         return [
+            {"component": "VTable", "content": [
+                {"component": "thead", "content": [{"component": "tr", "content": [
+                    {"component": "th", "text": title} for title in ("下载源文件", "字幕状态", "投放结果")
+                ]}]},
+                {"component": "tbody", "content": delivery_rows},
+            ]},
             {
                 "component": "VRow",
                 "content": [
