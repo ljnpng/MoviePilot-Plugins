@@ -24,22 +24,18 @@ def publish_subtitle(subtitle_file, source_video, target_video):
             raise FileExistsError(f"目标字幕已存在且内容不同：{destination}")
         return destination
 
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".autosub-", suffix=".tmp", delete=False) as stream:
-            temporary = Path(stream.name)
-            with subtitle.open("rb") as original:
-                shutil.copyfileobj(original, stream)
-            stream.flush()
-            os.fsync(stream.fileno())
-            os.fchmod(stream.fileno(), SUBTITLE_FILE_MODE)
+    with tempfile.NamedTemporaryFile(
+        dir=destination.parent, prefix=".autosub-", suffix=".tmp", delete_on_close=False,
+    ) as stream:
+        with subtitle.open("rb") as original:
+            shutil.copyfileobj(original, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+        os.fchmod(stream.fileno(), SUBTITLE_FILE_MODE)
         # 同目录硬链接发布完整字幕，不覆盖并发写入的文件。
         try:
-            os.link(temporary, destination)
+            os.link(stream.name, destination)
         except FileExistsError:
             if subtitle.read_bytes() != destination.read_bytes():
                 raise
-        return destination
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    return destination
