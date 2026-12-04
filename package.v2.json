@@ -1,15 +1,16 @@
 {
   "SsdSubtitleTranslate": {
-    "name": "SSD字幕翻译",
-    "description": "视频copy入库后从SSD下载目录读取字幕，翻译后单独写入媒体库。",
+    "name": "双语译幕",
+    "description": "视频 copy 入库后从源目录读取现有字幕，翻译为双语 SRT 并单独写入媒体库。",
     "labels": "字幕,AI",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "icon": "autosubtitles.jpeg",
     "author": "ljnpng (based on TimoYoung)",
     "author_url": "https://github.com/ljnpng",
     "level": 1,
     "v3": false,
     "history": {
+      "v1.1.0": "更名为「双语译幕」；移除未使用的音轨语音识别与会话缓存代码，修复首条内嵌字幕索引、中文字幕常见标签匹配、多行字幕批量翻译与重复探测问题",
       "v1.0.0": "独立插件；保留copy入库触发，限制SSD源目录读取，默认关闭音轨识别，单独投放双语字幕"
     }
   },

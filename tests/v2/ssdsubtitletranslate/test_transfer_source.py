@@ -35,8 +35,6 @@ def scenario(tmp_path):
     plugin._file_size = 0
     plugin._translate_zh = True
     plugin._translate_preference = "english_first"
-    plugin._enable_asr = False
-    plugin._auto_detect_language = False
     plugin._send_notify = False
     plugin._enable_merge = False
     plugin._enable_batch = False
@@ -50,22 +48,40 @@ def scenario(tmp_path):
     plugin.get_data = lambda key: copy.deepcopy(saved.get(key))
     source_item = SimpleNamespace(path=str(source), storage="local")
     target_item = SimpleNamespace(path=str(target), storage="local")
-    transfer = SimpleNamespace(success=True, transfer_type="copy", target_item=target_item,
-                               file_list_new=[str(target)])
-    event = SimpleNamespace(event_data={"fileitem": source_item, "transferinfo": transfer,
-                                       "mediainfo": SimpleNamespace(original_language="en")})
-    return SimpleNamespace(plugin=plugin, source=source, target=target, downloads=downloads,
-                           media=media, event=event, transfer=transfer, saved=saved)
+    transfer = SimpleNamespace(
+        success=True,
+        transfer_type="copy",
+        target_item=target_item,
+        file_list_new=[str(target)],
+    )
+    event = SimpleNamespace(
+        event_data={
+            "fileitem": source_item,
+            "transferinfo": transfer,
+            "mediainfo": SimpleNamespace(original_language="en"),
+        }
+    )
+    return SimpleNamespace(
+        plugin=plugin,
+        source=source,
+        target=target,
+        downloads=downloads,
+        media=media,
+        event=event,
+        transfer=transfer,
+        saved=saved,
+    )
 
 
-def english_subtitle(scenario):
+def english_subtitle(scenario, content="1\n00:00:01,000 --> 00:00:02,000\nHello\n"):
     subtitle = scenario.source.with_suffix(".en.srt")
-    subtitle.write_text("1\n00:00:01,000 --> 00:00:02,000\nHello\n", encoding="utf8")
+    subtitle.write_text(content, encoding="utf8")
     return subtitle
 
 
-def mock_metadata(monkeypatch):
-    metadata = Mock(return_value={"streams": [{"codec_type": "audio", "tags": {"language": "eng"}}]})
+def mock_metadata(monkeypatch, streams=None):
+    payload = {"streams": streams if streams is not None else [{"codec_type": "audio", "tags": {"language": "eng"}}]}
+    metadata = Mock(return_value=payload)
     monkeypatch.setattr(Ffmpeg, "get_video_metadata", metadata)
     return metadata
 
@@ -82,7 +98,20 @@ def test_transfer_event_queues_ssd_source_and_actual_hdd_destination(scenario):
     assert restored.target_video == str(scenario.target)
 
 
-@pytest.mark.parametrize("reason", ["disabled", "automatic_off", "move", "failed", "remote_source", "remote_target", "missing_source", "missing_target", "missing_source_item"])
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "disabled",
+        "automatic_off",
+        "move",
+        "failed",
+        "remote_source",
+        "remote_target",
+        "missing_source",
+        "missing_target",
+        "missing_source_item",
+    ],
+)
 def test_unsupported_transfer_is_not_queued(scenario, reason):
     if reason == "disabled":
         scenario.plugin._running = False
@@ -133,8 +162,8 @@ def test_existing_external_subtitle_is_read_before_its_library_copy(scenario, mo
     monkeypatch.setattr(Path, "open", guard_video_read)
     status = scenario.plugin._SsdSubtitleTranslate__process_autosub(str(scenario.source), str(scenario.target))
     assert status == TaskStatus.COMPLETED
-    assert all(call.args == (str(scenario.source),) for call in metadata.call_args_list)
-    assert metadata.call_count == 2
+    assert metadata.call_count == 1
+    assert metadata.call_args.args == (str(scenario.source),)
     translated = scenario.target.with_suffix(".zh.机翻.srt").read_text()
     assert "你好\nHello" in translated
     assert scenario.target.with_suffix(".zh.机翻.srt").stat().st_mode & 0o777 == 0o644
@@ -144,27 +173,36 @@ def test_existing_external_subtitle_is_read_before_its_library_copy(scenario, mo
     assert not list(scenario.media.glob(".autosub-*"))
 
 
-def test_audio_extraction_also_reads_only_ssd_video(scenario, monkeypatch, tmp_path):
-    import tempfile
+def test_embedded_subtitle_extraction_reads_only_ssd_video(scenario, monkeypatch):
+    metadata = mock_metadata(
+        monkeypatch,
+        streams=[
+            {"codec_type": "audio", "tags": {"language": "eng"}},
+            {"codec_type": "subtitle", "codec_name": "subrip", "tags": {"language": "eng"}},
+        ],
+    )
 
-    temporary_audio = tmp_path / "audio"
-    temporary_audio.mkdir()
-    monkeypatch.setattr(tempfile, "tempdir", str(temporary_audio))
-    metadata = mock_metadata(monkeypatch)
-    extracted = Mock(return_value=True)
-    monkeypatch.setattr(Ffmpeg, "extract_wav_from_video", extracted)
+    def fake_extract(video_path, subtitle_path, subtitle_index=None):
+        assert video_path == str(scenario.source)
+        assert subtitle_index == 0
+        Path(subtitle_path).write_text("1\n00:00:01,000 --> 00:00:02,000\nHello\n", encoding="utf8")
+        return True
 
-    def recognize(language, audio_file):
-        Path(f"{audio_file}.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\nHello\n")
-        return True, "en"
+    extract = Mock(side_effect=fake_extract)
+    monkeypatch.setattr(Ffmpeg, "extract_subtitle_from_video", extract)
 
-    scenario.plugin._enable_asr = True
-    scenario.plugin._SsdSubtitleTranslate__do_speech_recognition = recognize
     status = scenario.plugin._SsdSubtitleTranslate__process_autosub(str(scenario.source), str(scenario.target))
     assert status == TaskStatus.COMPLETED
-    assert extracted.call_args.args[0] == str(scenario.source)
-    assert all(call.args == (str(scenario.source),) for call in metadata.call_args_list)
+    assert metadata.call_count == 1
+    extract.assert_called_once()
     assert scenario.target.with_suffix(".zh.机翻.srt").exists()
+
+
+def test_no_available_subtitle_fails_cleanly(scenario, monkeypatch):
+    mock_metadata(monkeypatch)
+    status = scenario.plugin._SsdSubtitleTranslate__process_autosub(str(scenario.source), str(scenario.target))
+    assert status == TaskStatus.FAILED
+    scenario.plugin._openai.translate_to_zh.assert_not_called()
 
 
 def test_missing_ssd_file_never_falls_back_to_hdd(scenario, monkeypatch):
@@ -176,8 +214,9 @@ def test_missing_ssd_file_never_falls_back_to_hdd(scenario, monkeypatch):
     scenario.plugin._openai.translate_to_zh.assert_not_called()
 
 
-def test_existing_chinese_subtitle_skips_translation(scenario, monkeypatch):
-    scenario.source.with_suffix(".zh.srt").write_text("已有中文字幕")
+@pytest.mark.parametrize("suffix", [".zh.srt", ".chs.srt", ".zh-CN.srt", ".zh-Hans.srt"])
+def test_existing_chinese_subtitle_skips_translation(scenario, monkeypatch, suffix):
+    scenario.source.with_suffix(suffix).write_text("已有中文字幕", encoding="utf8")
     metadata = mock_metadata(monkeypatch)
     status = scenario.plugin._SsdSubtitleTranslate__process_autosub(str(scenario.source), str(scenario.target))
     assert status == TaskStatus.IGNORED
@@ -185,10 +224,64 @@ def test_existing_chinese_subtitle_skips_translation(scenario, monkeypatch):
     scenario.plugin._openai.translate_to_zh.assert_not_called()
 
 
+def test_batch_translation_handles_multiline_cues(scenario, monkeypatch):
+    english_subtitle(
+        scenario,
+        content=(
+            "1\n00:00:01,000 --> 00:00:02,000\nLine one\nLine two\n\n"
+            "2\n00:00:03,000 --> 00:00:04,000\nSecond cue\n"
+        ),
+    )
+    mock_metadata(monkeypatch)
+    scenario.plugin._enable_batch = True
+    scenario.plugin._batch_size = 10
+    scenario.plugin._openai.translate_to_zh.return_value = (True, "第一句\n第二句")
+
+    status = scenario.plugin._SsdSubtitleTranslate__process_autosub(str(scenario.source), str(scenario.target))
+    assert status == TaskStatus.COMPLETED
+    scenario.plugin._openai.translate_to_zh.assert_called_once()
+    sent_text = scenario.plugin._openai.translate_to_zh.call_args.args[0]
+    assert sent_text == "Line one Line two\nSecond cue"
+    translated = scenario.target.with_suffix(".zh.机翻.srt").read_text(encoding="utf8")
+    assert "第一句\nLine one\nLine two" in translated
+    assert "第二句\nSecond cue" in translated
+
+
+def test_gb18030_even_length_srt_is_decoded_without_utf16_mojibake(scenario, monkeypatch):
+    # 构造无 BOM 且总字节数为偶数的 GB18030 SRT，验证不会被 utf-16 误解为乱码。
+    content = "1\n00:00:01,000 --> 00:00:02,000\n测试字幕!\n"
+    raw = content.encode("gb18030")
+    if len(raw) % 2 != 0:
+        content = "1\n00:00:01,000 --> 00:00:02,000\n测试字幕!!\n"
+        raw = content.encode("gb18030")
+    assert len(raw) % 2 == 0
+
+    subtitle = scenario.source.with_suffix(".en.srt")
+    subtitle.write_bytes(raw)
+    mock_metadata(monkeypatch)
+    scenario.plugin._openai.translate_to_zh.return_value = (True, "译文")
+
+    status = scenario.plugin._SsdSubtitleTranslate__process_autosub(str(scenario.source), str(scenario.target))
+    assert status == TaskStatus.COMPLETED
+    sent_text = scenario.plugin._openai.translate_to_zh.call_args.args[0]
+    assert sent_text.startswith("测试字幕!")
+    translated = scenario.target.with_suffix(".zh.机翻.srt").read_text(encoding="utf8")
+    assert "译文\n测试字幕!" in translated
+
+
 def test_manual_processing_uses_successful_copy_history(scenario, monkeypatch):
-    history = SimpleNamespace(status=True, mode="copy", src_storage="local", dest_storage="local", dest=str(scenario.target))
+    history = SimpleNamespace(
+        status=True,
+        mode="copy",
+        src_storage="local",
+        dest_storage="local",
+        dest=str(scenario.target),
+    )
     lookup = Mock(return_value=history)
-    monkeypatch.setattr("app.plugins.ssdsubtitletranslate.TransferHistoryOper", lambda: SimpleNamespace(get_by_src=lookup))
+    monkeypatch.setattr(
+        "app.plugins.ssdsubtitletranslate.TransferHistoryOper",
+        lambda: SimpleNamespace(get_by_src=lookup),
+    )
     scenario.plugin._listen_transfer_event = False
     scenario.plugin._run_at_once([str(scenario.source)])
     task = scenario.plugin._task_queue.get_nowait()
@@ -198,38 +291,41 @@ def test_manual_processing_uses_successful_copy_history(scenario, monkeypatch):
 
 
 def test_manual_processing_without_copy_history_is_skipped(scenario, monkeypatch):
-    monkeypatch.setattr("app.plugins.ssdsubtitletranslate.TransferHistoryOper", lambda: SimpleNamespace(get_by_src=lambda *args, **kwargs: None))
+    monkeypatch.setattr(
+        "app.plugins.ssdsubtitletranslate.TransferHistoryOper",
+        lambda: SimpleNamespace(get_by_src=lambda *args, **kwargs: None),
+    )
     scenario.plugin._run_at_once([str(scenario.source)])
     assert scenario.plugin._task_queue.empty()
 
 
 def test_conflicting_subtitle_is_preserved_and_manual_retry_reuses_translation(scenario):
     output = scenario.source.with_suffix(".zh.机翻.srt")
-    output.write_text("你好\nHello")
+    output.write_text("你好\nHello", encoding="utf8")
     destination = scenario.target.with_suffix(".zh.机翻.srt")
-    destination.write_text("existing subtitle")
+    destination.write_text("existing subtitle", encoding="utf8")
     status = scenario.plugin._SsdSubtitleTranslate__process_autosub(str(scenario.source), str(scenario.target))
     assert status == TaskStatus.FAILED
-    assert destination.read_text() == "existing subtitle"
+    assert destination.read_text(encoding="utf8") == "existing subtitle"
     destination.unlink()
     status = scenario.plugin._SsdSubtitleTranslate__process_autosub(str(scenario.source), str(scenario.target))
     assert status == TaskStatus.COMPLETED
-    assert destination.read_text() == output.read_text()
+    assert destination.read_text(encoding="utf8") == output.read_text(encoding="utf8")
     scenario.plugin._openai.translate_to_zh.assert_not_called()
 
 
 def test_raw_generation_publishes_original_language_subtitle(scenario, monkeypatch):
     scenario.plugin._translate_zh = False
     generated = english_subtitle(scenario)
-    scenario.plugin._SsdSubtitleTranslate__target_subtitle_exists = Mock(return_value=False)
-    scenario.plugin._SsdSubtitleTranslate__generate_subtitle = Mock(return_value=(True, "en", generated))
+    scenario.plugin._SsdSubtitleTranslate__check_target_subtitle_exists = Mock(return_value=(False, {}))
+    scenario.plugin._SsdSubtitleTranslate__select_source_subtitle = Mock(return_value=(True, "en", str(generated)))
     assert scenario.plugin._SsdSubtitleTranslate__process_autosub(str(scenario.source), str(scenario.target)) == TaskStatus.COMPLETED
     assert scenario.target.with_suffix(".en.srt").read_bytes() == generated.read_bytes()
 
 
 def test_subtitle_publication_rejects_unrelated_file(scenario):
     unrelated = scenario.downloads / "Other.zh.srt"
-    unrelated.write_text("wrong video")
+    unrelated.write_text("wrong video", encoding="utf8")
     with pytest.raises(ValueError, match="不属于"):
         publish_subtitle(unrelated, scenario.source, scenario.target)
 
@@ -241,3 +337,102 @@ def test_historical_tasks_without_destination_can_still_be_displayed(scenario):
     scenario.saved["tasks"] = {"old": payload}
     assert scenario.plugin.load_tasks()["old"].target_video is None
     assert scenario.plugin.get_page()
+
+
+def test_reload_while_translation_in_flight_isolates_old_worker_from_new_queue(scenario, monkeypatch):
+    mock_metadata(monkeypatch)
+    plugin = scenario.plugin
+    plugin._running = False
+    plugin._stop_timeout = 0.05
+    plugin.update_config = lambda cfg: None
+
+    source_a = scenario.source
+    target_a = scenario.target
+    english_subtitle(scenario, content="1\n00:00:01,000 --> 00:00:02,000\nHello A\n")
+
+    source_b = scenario.downloads / "Original.S01E02.mkv"
+    target_b = scenario.media / "Renamed.S01E02.mkv"
+    source_b.write_bytes(b"source video b")
+    target_b.write_bytes(b"library video b")
+    source_b.with_suffix(".en.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\nHello B\n", encoding="utf8")
+
+    old_request_started = Event()
+    release_old_request = Event()
+    new_request_done = Event()
+
+    translator_v1 = Mock()
+
+    def slow_translate(text, context=None, max_retries=3, stop_event=None):
+        old_request_started.set()
+        release_old_request.wait(timeout=5)
+        return True, "旧译文"
+
+    translator_v1.translate_to_zh.side_effect = slow_translate
+
+    translator_v2 = Mock()
+
+    def fast_translate(text, context=None, max_retries=3, stop_event=None):
+        new_request_done.set()
+        return True, "新译文"
+
+    translator_v2.translate_to_zh.side_effect = fast_translate
+
+    translators = iter([translator_v1, translator_v2])
+    monkeypatch.setattr("app.plugins.ssdsubtitletranslate.OpenAi", lambda **kwargs: next(translators))
+
+    config = {
+        "enabled": True,
+        "listen_transfer_event": True,
+        "source_directory": str(scenario.downloads),
+        "file_size": 0,
+        "translate_zh": True,
+        "use_chatgpt": False,
+        "openai_key": "test-key",
+        "openai_url": "https://example.invalid",
+        "openai_model": "test-model",
+        "enable_batch": False,
+        "context_window": 0,
+        "max_retries": 0,
+    }
+
+    try:
+        plugin.init_plugin(config)
+        old_thread = plugin._consumer_thread
+        assert plugin.add_task(str(source_a), TaskSource.EVENT, str(target_a))
+        assert old_request_started.wait(timeout=3)
+
+        # 旧请求仍在阻塞时重载插件，stop_service 超时返回并启动新代际 worker。
+        plugin.init_plugin(config)
+        new_thread = plugin._consumer_thread
+        assert new_thread is not old_thread
+        assert old_thread.is_alive()
+        translator_v1.close.assert_not_called()
+
+        tasks_after_reload = plugin.load_tasks()
+        task_a_id = next(iter(tasks_after_reload))
+        assert tasks_after_reload[task_a_id].status == TaskStatus.FAILED
+
+        # 新队列入队任务 B，同时放行阻塞中的旧请求，验证旧线程不会消费新队列或污染任务状态。
+        assert plugin.add_task(str(source_b), TaskSource.EVENT, str(target_b))
+        release_old_request.set()
+
+        old_thread.join(timeout=3)
+        assert not old_thread.is_alive()
+        assert new_request_done.wait(timeout=3)
+        plugin._task_queue.join()
+
+        translator_v1.translate_to_zh.assert_called_once()
+        translator_v1.close.assert_called_once()
+        translator_v2.translate_to_zh.assert_called_once()
+        translator_v2.close.assert_not_called()
+
+        assert not target_a.with_suffix(".zh.机翻.srt").exists()
+        assert "新译文\nHello B" in target_b.with_suffix(".zh.机翻.srt").read_text(encoding="utf8")
+
+        final_tasks = plugin.load_tasks()
+        assert final_tasks[task_a_id].status == TaskStatus.FAILED
+        task_b = next(t for tid, t in final_tasks.items() if tid != task_a_id)
+        assert task_b.status == TaskStatus.COMPLETED
+    finally:
+        release_old_request.set()
+        plugin.stop_service()
