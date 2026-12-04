@@ -1,4 +1,18 @@
 {
+  "SsdSubtitleTranslate": {
+    "name": "SSD字幕翻译",
+    "description": "视频copy入库后从SSD下载目录读取字幕，翻译后单独写入媒体库。",
+    "labels": "字幕,AI",
+    "version": "1.0.0",
+    "icon": "autosubtitles.jpeg",
+    "author": "ljnpng (based on TimoYoung)",
+    "author_url": "https://github.com/ljnpng",
+    "level": 1,
+    "v3": false,
+    "history": {
+      "v1.0.0": "独立插件；保留copy入库触发，限制SSD源目录读取，默认关闭音轨识别，单独投放双语字幕"
+    }
+  },
   "ShortCutModified": {
     "name": "修改版快捷指令",
     "description": "IOS快捷指令，快速选片添加订阅。",
