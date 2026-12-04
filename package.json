@@ -24,15 +24,16 @@
   },
   "AutoSubv2": {
     "name": "AI字幕自动生成(v2)",
-    "description": "使用whisper自动生成视频文件字幕,使用大模型翻译字幕成中文。",
+    "description": "视频copy入库后从SSD下载目录生成字幕，单独写入媒体库。",
     "labels": "字幕",
-    "version": "2.5.1",
+    "version": "2.6.0",
     "icon": "autosubtitles.jpeg",
     "author": "TimoYoung",
     "level": 1,
     "v2": true,
     "v3": false,
     "history": {
+      "v2.6.0": "保留视频整理完成触发；只从SSD源目录读取视频和字幕，生成后按实际入库文件名写入媒体库",
       "v1.0": "first stable version",
       "v1.1": "优化字幕翻译逻辑，优化日志输出",
       "v1.2": "fix openai_proxy打开时,翻译失败的问题,优化日志输出",

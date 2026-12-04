@@ -17,15 +17,15 @@ import queue
 import threading
 from uuid import uuid4
 from app.core.config import settings
-from app.core.context import MediaInfo
+from app.db.transferhistory_oper import TransferHistoryOper
 from app.core.event import eventmanager, Event as MPEvent
-from app.schemas import TransferInfo
 from app.schemas.types import NotificationType, EventType
 from app.log import logger
 from app.plugins import _PluginBase
 from app.utils.system import SystemUtils
-from plugins.autosubv2.ffmpeg import Ffmpeg
-from plugins.autosubv2.translate.openai_translate import OpenAi
+from app.plugins.autosubv2.ffmpeg import Ffmpeg
+from app.plugins.autosubv2.translate.openai_translate import OpenAi
+from app.plugins.autosubv2.subtitle_output import SUBTITLE_FILE_MODE, publish_subtitle
 
 
 class UserInterruptException(Exception):
@@ -54,19 +54,20 @@ class TaskItem:
     add_time: datetime
     status: TaskStatus = TaskStatus.PENDING
     complete_time: datetime = None
+    target_video: str = None
 
 
 class AutoSubv2(_PluginBase):
     # 插件名称
     plugin_name = "AI字幕自动生成(v2)"
     # 插件描述
-    plugin_desc = "使用whisper自动生成视频文件字幕,使用大模型翻译字幕成中文。"
+    plugin_desc = "视频copy入库后从SSD下载目录生成字幕，单独写入媒体库。"
     # 插件图标
     plugin_icon = "autosubtitles.jpeg"
     # 主题色
     plugin_color = "#2C4F7E"
     # 插件版本
-    plugin_version = "2.5.1"
+    plugin_version = "2.6.0"
     # 插件作者
     plugin_author = "TimoYoung"
     # 作者主页
@@ -88,6 +89,7 @@ class AutoSubv2(_PluginBase):
     _enabled = None
     _clear_history = None
     _listen_transfer_event = None
+    _source_directory = Path("/downloads")
     _send_notify = None
     _translate_preference = None
     _run_now = None
@@ -110,13 +112,15 @@ class AutoSubv2(_PluginBase):
         # 如果没有配置信息， 则不处理
         if not config:
             return
+        self.stop_service()
         self._tasks = self.load_tasks()
         self._enabled = config.get('enabled', False)
         self._clear_history = config.get('clear_history', False)
         self._listen_transfer_event = config.get('listen_transfer_event', True)
+        self._source_directory = Path(config.get('source_directory') or '/downloads')
         self._run_now = config.get('run_now')
         if self._run_now:
-            self._path_list = list(set(config.get('path_list').split('\n')))
+            self._path_list = list(set(config.get('path_list', '').splitlines()))
         self._send_notify = config.get('send_notify', False)
         self._file_size = int(config.get('file_size')) if config.get('file_size') else 10
         # 字幕生成设置
@@ -199,6 +203,7 @@ class AutoSubv2(_PluginBase):
                     source=TaskSource(task_dict["source"]),
                     add_time=datetime.fromisoformat(task_dict["add_time"]),
                     status=TaskStatus(task_dict["status"]),
+                    target_video=task_dict.get("target_video"),
                     complete_time=datetime.fromisoformat(task_dict["complete_time"])
                     if task_dict.get("complete_time") else None,
                 )
@@ -212,6 +217,7 @@ class AutoSubv2(_PluginBase):
         return {
             "task_id": task.task_id,
             "video_file": task.video_file,
+            "target_video": task.target_video,
             "source": task.source.value,
             "add_time": task.add_time.isoformat() if task.add_time else None,
             "status": task.status.value,
@@ -222,20 +228,34 @@ class AutoSubv2(_PluginBase):
         tasks_dict = {task_id: self._serialize_task(task) for task_id, task in self._tasks.items()}
         self.save_data("tasks", tasks_dict)
 
-    def add_task(self, video_file: str, source: TaskSource):
+    def add_task(self, video_file: str, source: TaskSource, target_video: str = None):
         """
         添加新任务到队列和任务列表中，若任务已存在则跳过。
         :param video_file: 视频文件路径
         :param source: 任务来源（手动/事件）
         """
+        try:
+            video_file = str(self._source_video_path(video_file))
+            if target_video is None:
+                history = TransferHistoryOper().get_by_src(video_file, storage="local")
+                if (not history or not history.status or history.mode != "copy"
+                        or history.src_storage != "local" or history.dest_storage != "local"):
+                    raise ValueError("未找到本地copy整理成功记录")
+                target_video = history.dest
+            target_video = str(self._target_video_path(video_file, target_video))
+        except (OSError, ValueError, TypeError) as error:
+            logger.warning(f"不添加字幕任务：{error}")
+            return False
+
         task = TaskItem(
             task_id=str(uuid4()),
             video_file=video_file,
             source=source,
-            add_time=datetime.now()
+            add_time=datetime.now(),
+            target_video=target_video,
         )
 
-        if self.__is_duplicate_task(task.video_file):
+        if self.__is_duplicate_task(task.video_file, task.target_video):
             logger.info(f"任务已存在，跳过添加：{video_file}")
             return False
 
@@ -252,13 +272,15 @@ class AutoSubv2(_PluginBase):
         self.save_tasks()
         logger.info("插件历史任务已清除")
 
-    def __is_duplicate_task(self, video_file: str) -> bool:
+    def __is_duplicate_task(self, video_file: str, target_video: str) -> bool:
         with self._task_queue.mutex:
             for task in self._task_queue.queue:
-                if task.video_file == video_file:
+                if task.video_file == video_file and task.target_video == target_video:
                     return True
             # 还要检查当前正在处理的任务（即可能不在队列中，但正在被消费）
-            if self._consumer_thread and self._current_processing_task and self._current_processing_task.video_file == video_file:
+            if (self._consumer_thread and self._current_processing_task
+                    and self._current_processing_task.video_file == video_file
+                    and self._current_processing_task.target_video == target_video):
                 return True
         return False
 
@@ -273,7 +295,7 @@ class AutoSubv2(_PluginBase):
                 task.status = TaskStatus.IN_PROGRESS
                 self._tasks[task.task_id] = task
                 self.save_tasks()
-                task.status = self.__process_autosub(task.video_file)
+                task.status = self.__process_autosub(task.video_file, task.target_video)
                 task.complete_time = datetime.now()
                 self._tasks[task.task_id] = task
                 self.save_tasks()
@@ -287,27 +309,46 @@ class AutoSubv2(_PluginBase):
                 self._current_processing_task = None
         logger.info("消费线程已退出")
 
-    # 监听媒体入库事件，每个事件触发一次自动字幕任务
+    def _source_video_path(self, video_file):
+        video = Path(video_file)
+        if not video.is_absolute() or not self._source_directory.is_absolute():
+            raise ValueError("下载目录和视频路径必须是绝对路径")
+        video = video.resolve()
+        if not video.is_relative_to(self._source_directory.resolve()):
+            raise ValueError(f"源视频不在下载目录内：{video}")
+        if video.suffix.lower() not in settings.RMT_MEDIAEXT or not video.is_file():
+            raise ValueError(f"下载源视频不存在或类型不支持：{video}")
+        return video
+
+    @staticmethod
+    def _target_video_path(video_file, target_video):
+        if not target_video:
+            raise ValueError("缺少媒体库视频路径")
+        target = Path(target_video)
+        if not target.is_absolute():
+            raise ValueError("媒体库视频路径必须是绝对路径")
+        target = target.resolve()
+        if target == Path(video_file).resolve() or not target.is_file():
+            raise ValueError(f"媒体库视频不存在或与源视频相同：{target}")
+        return target
+
     @eventmanager.register(EventType.TransferComplete)
     def on_transfer_complete(self, event: MPEvent):
-        """监听媒体入库事件"""
-        if not self._listen_transfer_event:
+        """保留入库触发时机，视频内容始终读取下载目录中的源文件。"""
+        if not self._running or not self._listen_transfer_event or not event:
             return
-        item = event.event_data
-        item_media: MediaInfo = item.get("mediainfo")
-        logger.info(f"监听到媒体入库事件：{item_media.title}")
-        origin_lang = item_media.original_language
-        prefer_langs = ['zh', 'chi', 'zh-CN', 'chs', 'zhs', 'zh-Hans', 'zhong', 'simp', 'cn']
-        if origin_lang in prefer_langs:
-            logger.info(f"媒体原始语言为中文，跳过处理")
+        item = event.event_data or {}
+        media = item.get("mediainfo")
+        if media and media.original_language in ['zh', 'chi', 'zh-CN', 'chs', 'zhs', 'zh-Hans', 'zhong', 'simp', 'cn']:
             return
-
-        item_transfer: TransferInfo = item.get("transferinfo")
-        item_file_list = item_transfer.file_list_new
-
-        for file_path in item_file_list:
-            if os.path.splitext(file_path)[-1].lower() in settings.RMT_MEDIAEXT:
-                self.add_task(file_path, TaskSource.EVENT)
+        source = item.get("fileitem")
+        transfer = item.get("transferinfo")
+        if not source or not transfer or not transfer.success or transfer.transfer_type != "copy":
+            return
+        target = transfer.target_item
+        if source.storage != "local" or not target or target.storage != "local":
+            return
+        self.add_task(source.path, TaskSource.EVENT, target.path)
 
     def _run_at_once(self, path_list: List[str]):
         # 依次处理每个目录
@@ -335,18 +376,23 @@ class AutoSubv2(_PluginBase):
             return False
         return True
 
-    def __process_autosub(self, video_file) -> TaskStatus:
+    def __process_autosub(self, video_file, target_video) -> TaskStatus:
         if not video_file:
             return TaskStatus.FAILED
-        # 如果文件大小小于指定大小， 则不处理
-        if os.path.getsize(video_file) < self._file_size * 1024 * 1024:
-            return TaskStatus.IGNORED
-
         start_time = time.time()
         file_path, file_ext = os.path.splitext(video_file)
         file_name = os.path.basename(video_file)
 
         try:
+            self._source_video_path(video_file)
+            self._target_video_path(video_file, target_video)
+            if os.path.getsize(video_file) < self._file_size * 1024 * 1024:
+                return TaskStatus.IGNORED
+            # 上次已生成但投放失败时，只重试小字幕文件，不重新翻译。
+            translated_subtitle = Path(f"{file_path}.zh.机翻.srt")
+            if self._translate_zh and translated_subtitle.is_file():
+                publish_subtitle(translated_subtitle, video_file, target_video)
+                return TaskStatus.COMPLETED
             logger.info(f"开始处理文件：{video_file} ...")
             # 判断目的字幕（和内嵌）是否已存在
             if self.__target_subtitle_exists(video_file):
@@ -365,6 +411,10 @@ class AutoSubv2(_PluginBase):
                 logger.info(f"开始翻译字幕为中文 ...")
                 self.__translate_zh_subtitle(lang, gen_sub_path, f"{file_path}.zh.机翻.srt")
                 logger.info(f"翻译字幕完成：{file_name}.zh.机翻.srt")
+
+            output = f"{file_path}.zh.机翻.srt" if self._translate_zh else gen_sub_path
+            destination = publish_subtitle(output, video_file, target_video)
+            logger.info(f"字幕已写入媒体库：{destination}")
 
             end_time = time.time()
             message = f" 媒体: {file_name}\n 处理完成\n 字幕原始语言: {lang}\n "
@@ -632,8 +682,17 @@ class AutoSubv2(_PluginBase):
         :param srt_data: 字幕数据
         :return:
         """
-        with open(file_path, 'w', encoding="utf8") as f:
-            f.write(srt.compose(srt_data))
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf8", dir=Path(file_path).parent,
+                                             prefix=".autosub-", suffix=".tmp", delete=False) as stream:
+                temporary = stream.name
+                stream.write(srt.compose(srt_data))
+            os.chmod(temporary, SUBTITLE_FILE_MODE)
+            os.replace(temporary, file_path)
+        finally:
+            if temporary and os.path.exists(temporary):
+                os.remove(temporary)
 
     def __merge_srt(self, subtitle_data):
         """
@@ -1096,7 +1155,7 @@ class AutoSubv2(_PluginBase):
                                         'props': {
                                             'model': 'listen_transfer_event',
                                             'label': '媒体入库自动执行',
-                                            'hint': '监听媒体入库事件，自动执行字幕生成'
+                                            'hint': 'copy入库成功后读取下载源文件，只把生成字幕写入媒体库'
                                         }
                                     }
                                 ]
@@ -1119,6 +1178,21 @@ class AutoSubv2(_PluginBase):
                     },
                     {
                         'component': 'VRow',
+                        'content': [{
+                            'component': 'VCol',
+                            'props': {'cols': 12},
+                            'content': [{
+                                'component': 'VTextField',
+                                'props': {
+                                    'model': 'source_directory',
+                                    'label': 'SSD下载目录',
+                                    'hint': '容器内绝对路径；自动和手动任务只从此目录读取视频',
+                                },
+                            }],
+                        }],
+                    },
+                    {
+                        'component': 'VRow',
                         'props': {'v-show': 'run_now'},
                         'content': [
                             {
@@ -1131,7 +1205,7 @@ class AutoSubv2(_PluginBase):
                                             'model': 'path_list',
                                             'label': '媒体路径',
                                             'rows': 3,
-                                            'placeholder': '绝对路径，每行一个。支持文件和文件夹'
+                                            'placeholder': '下载目录内的源视频或文件夹，每行一个；需要已有copy整理成功记录'
                                         }
                                     }
                                 ]
@@ -1538,6 +1612,7 @@ class AutoSubv2(_PluginBase):
             "clear_history": False,
             "send_notify": False,
             "listen_transfer_event": True,
+            "source_directory": "/downloads",
             "run_now": False,
             "path_list": "",
             "file_size": "10",
@@ -1610,6 +1685,7 @@ class AutoSubv2(_PluginBase):
                 "content": [
                     {"component": "td", "text": add_time_str},
                     {"component": "td", "text": task.video_file},
+                    {"component": "td", "text": task.target_video or "-"},
                     {"component": "td", "text": source_label},
                     {"component": "td", "text": complete_time_str},
                     {
@@ -1643,7 +1719,12 @@ class AutoSubv2(_PluginBase):
                                             {
                                                 "component": "th",
                                                 "props": {"class": "text-start ps-4"},
-                                                "text": "视频文件"
+                                                "text": "下载源视频"
+                                            },
+                                            {
+                                                "component": "th",
+                                                "props": {"class": "text-start ps-4"},
+                                                "text": "媒体库视频"
                                             },
                                             {
                                                 "component": "th",
