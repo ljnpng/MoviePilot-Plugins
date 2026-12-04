@@ -2,7 +2,7 @@ import copy
 import queue
 from datetime import datetime
 from pathlib import Path
-from threading import Event
+from threading import Event, RLock
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -26,6 +26,8 @@ def scenario(tmp_path):
     saved = {}
     plugin = object.__new__(SsdSubtitleTranslate)
     plugin._tasks = {}
+    plugin._tasks_lock = RLock()
+    plugin._pending_tasks = {}
     plugin._task_queue = queue.Queue()
     plugin._current_processing_task = None
     plugin._consumer_thread = None
@@ -269,7 +271,8 @@ def test_gb18030_even_length_srt_is_decoded_without_utf16_mojibake(scenario, mon
     assert "译文\n测试字幕!" in translated
 
 
-def test_manual_processing_uses_successful_copy_history(scenario, monkeypatch):
+@pytest.mark.parametrize("process_directory", [False, True])
+def test_manual_processing_uses_successful_copy_history(scenario, monkeypatch, process_directory):
     history = SimpleNamespace(
         status=True,
         mode="copy",
@@ -283,7 +286,7 @@ def test_manual_processing_uses_successful_copy_history(scenario, monkeypatch):
         lambda: SimpleNamespace(get_by_src=lookup),
     )
     scenario.plugin._listen_transfer_event = False
-    scenario.plugin._run_at_once([str(scenario.source)])
+    scenario.plugin._run_at_once([str(scenario.downloads if process_directory else scenario.source)])
     task = scenario.plugin._task_queue.get_nowait()
     assert task.source == TaskSource.MANUAL
     assert task.target_video == str(scenario.target)
@@ -301,7 +304,7 @@ def test_manual_processing_without_copy_history_is_skipped(scenario, monkeypatch
 
 def test_conflicting_subtitle_is_preserved_and_manual_retry_reuses_translation(scenario):
     output = scenario.source.with_suffix(".zh.机翻.srt")
-    output.write_text("你好\nHello", encoding="utf8")
+    output.write_text("1\n00:00:01,000 --> 00:00:02,000\n你好\nHello\n", encoding="utf8")
     destination = scenario.target.with_suffix(".zh.机翻.srt")
     destination.write_text("existing subtitle", encoding="utf8")
     status = scenario.plugin._SsdSubtitleTranslate__process_autosub(str(scenario.source), str(scenario.target))
@@ -317,8 +320,7 @@ def test_conflicting_subtitle_is_preserved_and_manual_retry_reuses_translation(s
 def test_raw_generation_publishes_original_language_subtitle(scenario, monkeypatch):
     scenario.plugin._translate_zh = False
     generated = english_subtitle(scenario)
-    scenario.plugin._SsdSubtitleTranslate__check_target_subtitle_exists = Mock(return_value=(False, {}))
-    scenario.plugin._SsdSubtitleTranslate__select_source_subtitle = Mock(return_value=(True, "en", str(generated)))
+    mock_metadata(monkeypatch)
     assert scenario.plugin._SsdSubtitleTranslate__process_autosub(str(scenario.source), str(scenario.target)) == TaskStatus.COMPLETED
     assert scenario.target.with_suffix(".en.srt").read_bytes() == generated.read_bytes()
 
@@ -436,3 +438,132 @@ def test_reload_while_translation_in_flight_isolates_old_worker_from_new_queue(s
     finally:
         release_old_request.set()
         plugin.stop_service()
+
+
+def test_simultaneous_events_only_enqueue_one_task(scenario):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    barrier = Barrier(8)
+
+    def enqueue():
+        barrier.wait(timeout=3)
+        return scenario.plugin.add_task(str(scenario.source), TaskSource.EVENT, str(scenario.target))
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = list(executor.map(lambda _: enqueue(), range(8)))
+    assert sum(results) == 1
+    assert scenario.plugin._task_queue.qsize() == 1
+    assert len(scenario.plugin.load_tasks()) == 1
+
+
+def test_failed_translation_does_not_publish_or_cache_failure_marker(scenario, monkeypatch):
+    original = english_subtitle(scenario)
+    mock_metadata(monkeypatch)
+    scenario.plugin._openai.translate_to_zh.return_value = (False, "upstream unavailable")
+    status = scenario.plugin._SsdSubtitleTranslate__process_autosub(str(scenario.source), str(scenario.target))
+    assert status == TaskStatus.FAILED
+    assert original.read_text().endswith("Hello\n")
+    assert not scenario.source.with_suffix(".zh.机翻.srt").exists()
+    assert not scenario.target.with_suffix(".zh.机翻.srt").exists()
+
+
+def test_empty_subtitle_does_not_publish_or_cache_empty_translation(scenario, monkeypatch):
+    english_subtitle(scenario, content="")
+    mock_metadata(monkeypatch)
+    status = scenario.plugin._SsdSubtitleTranslate__process_autosub(str(scenario.source), str(scenario.target))
+    assert status == TaskStatus.FAILED
+    scenario.plugin._openai.translate_to_zh.assert_not_called()
+    assert not scenario.source.with_suffix(".zh.机翻.srt").exists()
+    assert not scenario.target.with_suffix(".zh.机翻.srt").exists()
+
+
+@pytest.mark.parametrize("suffix", [".en.srt", ".zh.机翻.srt"])
+def test_sidecar_symlink_outside_source_directory_is_not_read(scenario, monkeypatch, suffix):
+    outside = scenario.media / "outside.en.srt"
+    outside.write_text("1\n00:00:01,000 --> 00:00:02,000\nOutside\n")
+    scenario.source.with_suffix(suffix).symlink_to(outside)
+    mock_metadata(monkeypatch)
+    status = scenario.plugin._SsdSubtitleTranslate__process_autosub(str(scenario.source), str(scenario.target))
+    assert status == TaskStatus.FAILED
+    scenario.plugin._openai.translate_to_zh.assert_not_called()
+
+
+def test_subtitle_directory_is_scanned_once(scenario, monkeypatch):
+    import os
+
+    english_subtitle(scenario)
+    mock_metadata(monkeypatch)
+    scan = Mock(wraps=os.scandir)
+    monkeypatch.setattr("app.plugins.ssdsubtitletranslate.os.scandir", scan)
+    status = scenario.plugin._SsdSubtitleTranslate__process_autosub(str(scenario.source), str(scenario.target))
+    assert status == TaskStatus.COMPLETED
+    scan.assert_called_once_with(scenario.downloads)
+
+
+def test_initialization_preserves_existing_task_history(scenario):
+    record = TaskItem(task_id="previous", video_file=str(scenario.source), source=TaskSource.EVENT,
+                      add_time=datetime.now(), status=TaskStatus.COMPLETED, target_video=str(scenario.target))
+    scenario.saved["tasks"] = {record.task_id: scenario.plugin._serialize_task(record)}
+    scenario.plugin._tasks = None
+    scenario.plugin.init_plugin({"enabled": False})
+    assert scenario.plugin.load_tasks()["previous"].status == TaskStatus.COMPLETED
+
+
+def test_failed_task_persistence_allows_retry_without_orphaned_queue_entry(scenario):
+    save_data = scenario.plugin.save_data
+    scenario.plugin.save_data = Mock(side_effect=RuntimeError("storage unavailable"))
+    with pytest.raises(RuntimeError, match="storage unavailable"):
+        scenario.plugin.add_task(str(scenario.source), TaskSource.EVENT, str(scenario.target))
+    assert scenario.plugin._task_queue.empty()
+    assert scenario.plugin._tasks == {}
+    scenario.plugin.save_data = save_data
+    assert scenario.plugin.add_task(str(scenario.source), TaskSource.EVENT, str(scenario.target))
+    assert scenario.plugin._task_queue.qsize() == 1
+
+
+def test_stopped_task_never_publishes_cached_subtitle(scenario):
+    scenario.source.with_suffix(".zh.机翻.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\n你好\nHello\n")
+    scenario.plugin._event.set()
+    status = scenario.plugin._SsdSubtitleTranslate__process_autosub(str(scenario.source), str(scenario.target))
+    assert status == TaskStatus.FAILED
+    assert not scenario.target.with_suffix(".zh.机翻.srt").exists()
+
+
+def test_batch_api_failure_does_not_retry_every_cue(scenario, monkeypatch):
+    english_subtitle(scenario, content="1\n00:00:01,000 --> 00:00:02,000\nHello\n\n2\n00:00:03,000 --> 00:00:04,000\nWorld\n")
+    mock_metadata(monkeypatch)
+    scenario.plugin._enable_batch = True
+    scenario.plugin._openai.translate_to_zh.return_value = (False, "HTTP 401")
+    status = scenario.plugin._SsdSubtitleTranslate__process_autosub(str(scenario.source), str(scenario.target))
+    assert status == TaskStatus.FAILED
+    scenario.plugin._openai.translate_to_zh.assert_called_once()
+    assert not scenario.target.with_suffix(".zh.机翻.srt").exists()
+
+
+def test_worker_persistence_error_records_failure_and_releases_queue_entry(scenario):
+    from threading import Thread
+
+    plugin = scenario.plugin
+    assert plugin.add_task(str(scenario.source), TaskSource.EVENT, str(scenario.target))
+    recorded = Event()
+    save_data = plugin.save_data
+    attempts = 0
+
+    def save_after_transient_failure(key, value):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("temporary storage failure")
+        save_data(key, value)
+        recorded.set()
+
+    plugin.save_data = save_after_transient_failure
+    plugin._consumer_thread = Thread(target=plugin._consume_tasks, daemon=True)
+    plugin._consumer_thread.start()
+    try:
+        assert recorded.wait(timeout=3)
+    finally:
+        plugin.stop_service()
+    assert all(task.status == TaskStatus.FAILED for task in plugin.load_tasks().values())
+    assert plugin._pending_tasks == {}

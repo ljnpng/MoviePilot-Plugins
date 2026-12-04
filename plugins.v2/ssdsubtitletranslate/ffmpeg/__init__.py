@@ -19,7 +19,7 @@ class Ffmpeg:
             str(video_path),
         ]
         try:
-            result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+            result = subprocess.run(command, capture_output=True, check=False)
             if result.returncode == 0:
                 return json.loads(result.stdout.decode("utf-8"))
             stderr = result.stderr.decode("utf-8", errors="replace").strip()
@@ -40,7 +40,7 @@ class Ffmpeg:
         command.append(str(subtitle_path))
 
         try:
-            result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+            result = subprocess.run(command, capture_output=True, check=False)
             if result.returncode == 0:
                 return True
             stderr = result.stderr.decode("utf-8", errors="replace").strip()

@@ -8,10 +8,11 @@ import time
 import traceback
 from dataclasses import dataclass
 from datetime import datetime
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path
+from functools import lru_cache
 from threading import Event
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any
 from uuid import uuid4
 
 import iso639
@@ -53,7 +54,8 @@ def _parse_int(value: Any, default: int, minimum: int = 0) -> int:
         return default
 
 
-def _normalize_lang_code(tag: Optional[str]) -> Optional[str]:
+@lru_cache(maxsize=256)
+def _normalize_lang_code(tag: str | None) -> str | None:
     """将常见语言标记（ISO-639、BCP-47、中文字幕常见缩写）规范为 ISO 639-1 代码。"""
     if not tag or not isinstance(tag, str):
         return None
@@ -79,12 +81,12 @@ class UserInterruptException(Exception):
     """用户中断当前任务的异常。"""
 
 
-class TaskSource(Enum):
+class TaskSource(StrEnum):
     MANUAL = "manual"
     EVENT = "event"
 
 
-class TaskStatus(Enum):
+class TaskStatus(StrEnum):
     PENDING = "pending"
     IN_PROGRESS = "in_progress"
     COMPLETED = "completed"
@@ -92,15 +94,15 @@ class TaskStatus(Enum):
     FAILED = "failed"
 
 
-@dataclass
+@dataclass(slots=True)
 class TaskItem:
     task_id: str
     video_file: str
     source: TaskSource
     add_time: datetime
     status: TaskStatus = TaskStatus.PENDING
-    complete_time: Optional[datetime] = None
-    target_video: Optional[str] = None
+    complete_time: datetime | None = None
+    target_video: str | None = None
 
 
 class SsdSubtitleTranslate(_PluginBase):
@@ -113,7 +115,7 @@ class SsdSubtitleTranslate(_PluginBase):
     # 主题色
     plugin_color = "#2C4F7E"
     # 插件版本
-    plugin_version = "1.1.0"
+    plugin_version = "1.2.0"
     # 插件作者
     plugin_author = "ljnpng (based on TimoYoung)"
     # 作者主页
@@ -126,12 +128,12 @@ class SsdSubtitleTranslate(_PluginBase):
     auth_level = 1
 
     # 运行时状态与配置属性
-    _tasks: Optional[Dict[str, TaskItem]] = None
-    _task_queue: Optional[queue.Queue] = None
-    _consumer_thread: Optional[threading.Thread] = None
-    _current_processing_task: Optional[TaskItem] = None
+    _tasks: dict[str, TaskItem] | None = None
+    _task_queue: queue.Queue | None = None
+    _consumer_thread: threading.Thread | None = None
+    _current_processing_task: TaskItem | None = None
     _running: bool = False
-    _event: Event = Event()
+    _event: Event
     _stop_timeout: float = 10.0
     _enabled: bool = False
     _clear_history: bool = False
@@ -140,15 +142,23 @@ class SsdSubtitleTranslate(_PluginBase):
     _send_notify: bool = False
     _translate_preference: str = "english_first"
     _run_now: bool = False
-    _path_list: List[str] = []
+    _path_list: list[str]
     _file_size: int = 10
     _translate_zh: bool = False
-    _openai: Optional[OpenAi] = None
+    _openai: OpenAi | None = None
     _enable_batch: bool = True
     _batch_size: int = 10
     _context_window: int = 5
     _max_retries: int = 3
     _enable_merge: bool = False
+
+    def __init__(self):
+        super().__init__()
+        self._tasks = None
+        self._tasks_lock = threading.RLock()
+        self._pending_tasks: dict[tuple[str, str], str] = {}
+        self._event = Event()
+        self._path_list = []
 
     def init_plugin(self, config=None):
         if not config:
@@ -247,9 +257,9 @@ class SsdSubtitleTranslate(_PluginBase):
         self._enable_merge = bool(config.get("enable_merge", False))
         return True
 
-    def load_tasks(self) -> Dict[str, TaskItem]:
+    def load_tasks(self) -> dict[str, TaskItem]:
         raw_tasks = self.get_data("tasks") or {}
-        tasks: Dict[str, TaskItem] = {}
+        tasks: dict[str, TaskItem] = {}
         for task_id, task_dict in raw_tasks.items():
             try:
                 tasks[task_id] = TaskItem(
@@ -282,10 +292,13 @@ class SsdSubtitleTranslate(_PluginBase):
         }
 
     def save_tasks(self):
-        tasks_dict = {task_id: self._serialize_task(task) for task_id, task in self._tasks.items()}
-        self.save_data("tasks", tasks_dict)
+        with self._tasks_lock:
+            if self._tasks is None:
+                return
+            tasks_dict = {task_id: self._serialize_task(task) for task_id, task in self._tasks.items()}
+            self.save_data("tasks", tasks_dict)
 
-    def add_task(self, video_file: str, source: TaskSource, target_video: str = None) -> bool:
+    def add_task(self, video_file: str, source: TaskSource, target_video: str | None = None) -> bool:
         """添加新任务到队列，校验源视频与媒体库目标路径；重复任务自动跳过。"""
         try:
             video_file = str(self._source_video_path(video_file))
@@ -313,44 +326,40 @@ class SsdSubtitleTranslate(_PluginBase):
             target_video=target_video,
         )
 
-        if self.__is_duplicate_task(task.video_file, task.target_video):
-            logger.info(f"任务已存在，跳过添加：{video_file}")
-            return False
-
-        self._task_queue.put(task)
-        self._tasks[task.task_id] = task
-        self.save_tasks()
+        with self._tasks_lock:
+            if not self._running or self._task_queue is None:
+                return False
+            key = (video_file, target_video)
+            if key in self._pending_tasks:
+                logger.info(f"任务已存在，跳过添加：{video_file}")
+                return False
+            self._pending_tasks[key] = task.task_id
+            self._tasks[task.task_id] = task
+            try:
+                self.save_tasks()
+            except Exception:
+                del self._pending_tasks[key]
+                del self._tasks[task.task_id]
+                raise
+            self._task_queue.put(task)
         logger.info(f"加入任务队列：{video_file}")
         return True
 
     def clear_tasks(self):
-        self._tasks = {
-            task_id: task
-            for task_id, task in self._tasks.items()
-            if task.status in (TaskStatus.PENDING, TaskStatus.IN_PROGRESS)
-        }
-        self.save_tasks()
+        with self._tasks_lock:
+            self._tasks = {
+                task_id: task
+                for task_id, task in self._tasks.items()
+                if task.status in (TaskStatus.PENDING, TaskStatus.IN_PROGRESS)
+            }
+            self.save_tasks()
         logger.info("历史任务记录已清除")
-
-    def __is_duplicate_task(self, video_file: str, target_video: str) -> bool:
-        with self._task_queue.mutex:
-            for task in self._task_queue.queue:
-                if task.video_file == video_file and task.target_video == target_video:
-                    return True
-            if (
-                self._consumer_thread
-                and self._current_processing_task
-                and self._current_processing_task.video_file == video_file
-                and self._current_processing_task.target_video == target_video
-            ):
-                return True
-        return False
 
     def _consume_tasks(
         self,
-        stop_event: Optional[Event] = None,
-        task_queue: Optional[queue.Queue] = None,
-        translator: Optional[OpenAi] = None,
+        stop_event: Event | None = None,
+        task_queue: queue.Queue | None = None,
+        translator: OpenAi | None = None,
     ):
         active_event = stop_event or self._event
         active_queue = task_queue or self._task_queue
@@ -372,30 +381,45 @@ class SsdSubtitleTranslate(_PluginBase):
                     break
 
                 try:
-                    self._current_processing_task = task
+                    with self._tasks_lock:
+                        if active_event.is_set():
+                            break
+                        self._current_processing_task = task
+                        task.status = TaskStatus.IN_PROGRESS
+                        self._tasks[task.task_id] = task
+                        self.save_tasks()
                     logger.info(f"开始处理任务 {task.task_id}：{task.video_file}")
-                    task.status = TaskStatus.IN_PROGRESS
-                    self._tasks[task.task_id] = task
-                    self.save_tasks()
                     status = self.__process_autosub(
                         task.video_file,
                         task.target_video,
                         stop_event=active_event,
                         translator=active_translator,
                     )
-                    if active_event.is_set():
-                        # 停止或重载后不再覆盖已被标记失败的任务状态，避免污染新实例。
-                        break
-                    task.status = status
-                    task.complete_time = datetime.now()
-                    self._tasks[task.task_id] = task
-                    self.save_tasks()
+                    with self._tasks_lock:
+                        if active_event.is_set():
+                            break
+                        task.status = status
+                        task.complete_time = datetime.now()
+                        self._tasks[task.task_id] = task
+                        self.save_tasks()
                 except Exception as err:
                     logger.error(f"消费任务时发生异常：{err}")
                     logger.error(traceback.format_exc())
+                    with self._tasks_lock:
+                        if not active_event.is_set():
+                            task.status = TaskStatus.FAILED
+                            task.complete_time = datetime.now()
+                            try:
+                                self.save_tasks()
+                            except Exception as save_error:
+                                logger.error(f"保存失败任务状态失败：{save_error}")
                 finally:
-                    if self._current_processing_task is task:
-                        self._current_processing_task = None
+                    with self._tasks_lock:
+                        if self._current_processing_task is task:
+                            self._current_processing_task = None
+                        key = (task.video_file, task.target_video)
+                        if self._pending_tasks.get(key) == task.task_id:
+                            del self._pending_tasks[key]
                     active_queue.task_done()
         finally:
             if active_translator is not None:
@@ -443,16 +467,22 @@ class SsdSubtitleTranslate(_PluginBase):
             return
         self.add_task(source.path, TaskSource.EVENT, target.path)
 
-    def _run_at_once(self, path_list: List[str]):
-        for path in path_list:
-            if not os.path.exists(path) or not os.path.isabs(path):
+    def _run_at_once(self, path_list: list[str]):
+        source_directory = self._source_directory.resolve()
+        for value in path_list:
+            path = Path(value)
+            if not path.is_absolute() or not path.exists():
                 logger.warning(f"目录或文件无效，跳过处理：{path}")
                 continue
-            if os.path.isdir(path):
+            path = path.resolve()
+            if not path.is_relative_to(source_directory):
+                logger.warning(f"手动处理路径不在源目录内：{path}")
+                continue
+            if path.is_dir():
                 for video_file in self.__get_library_files(path):
                     self.add_task(video_file, TaskSource.MANUAL)
-            elif os.path.splitext(path)[-1].lower() in settings.RMT_MEDIAEXT:
-                self.add_task(path, TaskSource.MANUAL)
+            elif path.suffix.lower() in settings.RMT_MEDIAEXT:
+                self.add_task(str(path), TaskSource.MANUAL)
 
     def _notify(self, message: str):
         if self._send_notify:
@@ -462,8 +492,8 @@ class SsdSubtitleTranslate(_PluginBase):
         self,
         video_file,
         target_video,
-        stop_event: Optional[Event] = None,
-        translator: Optional[OpenAi] = None,
+        stop_event: Event | None = None,
+        translator: OpenAi | None = None,
     ) -> TaskStatus:
         if not video_file:
             return TaskStatus.FAILED
@@ -474,6 +504,8 @@ class SsdSubtitleTranslate(_PluginBase):
         file_name = os.path.basename(video_file)
 
         try:
+            if active_event.is_set():
+                raise UserInterruptException("用户中断当前任务")
             self._source_video_path(video_file)
             self._target_video_path(video_file, target_video)
             if os.path.getsize(video_file) < self._file_size * 1024 * 1024:
@@ -482,16 +514,28 @@ class SsdSubtitleTranslate(_PluginBase):
             # 上次已翻译但投放失败时直接复用现有双语字幕，不重复消耗接口额度。
             translated_subtitle = Path(f"{file_path}{TRANSLATED_SUFFIX}")
             if self._translate_zh and translated_subtitle.is_file():
+                if not translated_subtitle.resolve().is_relative_to(self._source_directory.resolve()):
+                    raise ValueError("缓存字幕不在源目录内")
+                cached_subtitles = self.__load_srt(str(translated_subtitle))
+                if not cached_subtitles or any("[翻译失败]" in cue.content for cue in cached_subtitles):
+                    raise ValueError("缓存字幕为空或包含失败译文，拒绝投放")
+                if active_event.is_set():
+                    raise UserInterruptException("用户中断当前任务")
                 publish_subtitle(translated_subtitle, video_file, target_video)
                 return TaskStatus.COMPLETED
 
             logger.info(f"开始处理文件：{video_file}")
-            exists, video_meta = self.__check_target_subtitle_exists(video_file)
+            subtitle_files = self.__subtitle_files(video_file)
+            exists, video_meta = self.__check_target_subtitle_exists(video_file, subtitle_files)
             if exists:
                 logger.warning(f"目标语言字幕已存在，跳过处理：{video_file}")
                 return TaskStatus.IGNORED
 
-            ret, lang, source_sub_path = self.__select_source_subtitle(video_file, file_path, video_meta)
+            if video_meta is None:
+                return TaskStatus.FAILED
+            ret, lang, source_sub_path = self.__select_source_subtitle(
+                video_file, file_path, video_meta, subtitle_files,
+            )
             if not ret:
                 self._notify(f"媒体：{file_name}\n未找到可用字幕，已跳过")
                 return TaskStatus.FAILED
@@ -533,22 +577,16 @@ class SsdSubtitleTranslate(_PluginBase):
             logger.error(traceback.format_exc())
             return TaskStatus.FAILED
 
-    def __check_target_subtitle_exists(self, video_file: str) -> Tuple[bool, Optional[dict]]:
+    def __check_target_subtitle_exists(
+        self, video_file: str, subtitle_files: tuple[str, ...],
+    ) -> tuple[bool, dict | None]:
         """检查源视频是否已有目标语言外挂或内嵌字幕，顺带返回复用的视频元数据。"""
-        if self._translate_zh:
-            prefer_langs: Optional[Iterable[str]] = {"zh"}
-            strict = True
-        elif self._translate_preference == "english_first":
-            prefer_langs = {"en"}
-            strict = False
-        elif self._translate_preference == "english_only":
-            prefer_langs = {"en"}
-            strict = True
-        else:
-            prefer_langs = None
-            strict = False
+        if not self._translate_zh:
+            return False, Ffmpeg.get_video_metadata(video_file)
+        prefer_langs = {"zh"}
+        strict = True
 
-        exist, _, _ = self.__external_subtitle_exists(video_file, prefer_langs, strict=strict)
+        exist, _, _ = self.__external_subtitle_exists(video_file, subtitle_files, prefer_langs, strict=strict)
         if exist:
             return True, None
 
@@ -569,15 +607,10 @@ class SsdSubtitleTranslate(_PluginBase):
         self,
         video_file: str,
         subtitle_prefix: str,
-        video_meta: Optional[dict] = None,
-    ) -> Tuple[bool, Optional[str], Optional[str]]:
+        video_meta: dict,
+        subtitle_files: tuple[str, ...],
+    ) -> tuple[bool, str | None, str | None]:
         """从源视频同目录外挂 SRT 或内嵌文本字幕中选取翻译来源。"""
-        if video_meta is None:
-            video_meta = Ffmpeg.get_video_metadata(video_file)
-        if not video_meta:
-            logger.error("获取源视频元数据失败，跳过后续处理")
-            return False, None, None
-
         if self._translate_preference == "english_only":
             prefer_subtitle_langs = {"en"}
             strict = True
@@ -593,6 +626,7 @@ class SsdSubtitleTranslate(_PluginBase):
         logger.info(f"按偏好语言 {sorted(prefer_subtitle_langs)} 匹配外挂 SRT 与内嵌文本字幕")
         external_sub_exist, external_sub_lang, external_sub_name = self.__external_subtitle_exists(
             video_file,
+            subtitle_files,
             prefer_subtitle_langs,
             only_srt=True,
             strict=strict,
@@ -644,65 +678,49 @@ class SsdSubtitleTranslate(_PluginBase):
         return True, lang_code, extracted_sub_path
 
     @staticmethod
-    def __get_library_files(in_path: str, exclude_path: Optional[str] = None):
-        if not os.path.isdir(in_path):
-            yield in_path
-            return
-
-        excludes = [os.path.abspath(p) for p in exclude_path.split(",") if p] if exclude_path else []
-        for root, _, files in os.walk(in_path):
-            abs_root = os.path.abspath(root)
-            if any(abs_root.startswith(path) for path in excludes):
-                continue
-            for file in files:
-                if os.path.splitext(file)[-1].lower() in settings.RMT_MEDIAEXT:
-                    yield os.path.join(root, file)
+    def __get_library_files(in_path: Path):
+        for root, _, files in in_path.walk():
+            for filename in files:
+                video = root / filename
+                if video.suffix.lower() in settings.RMT_MEDIAEXT:
+                    yield str(video)
 
     @staticmethod
-    def __load_srt(file_path: str) -> List[srt.Subtitle]:
+    def __load_srt(file_path: str) -> list[srt.Subtitle]:
         """读取 SRT 文件，仅在存在 UTF-16 BOM 时按 UTF-16 解码，其余兼容 UTF-8 BOM 与 GB18030。"""
         raw = Path(file_path).read_bytes()
         if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
             srt_text = raw.decode("utf-16")
         else:
-            for encoding in ("utf-8-sig", "gb18030", "latin-1"):
+            for encoding in ("utf-8-sig", "gb18030"):
                 try:
                     srt_text = raw.decode(encoding)
                     break
                 except UnicodeDecodeError:
                     continue
             else:
-                srt_text = raw.decode("utf-8", errors="replace")
+                raise ValueError("字幕编码不受支持，需要 UTF-8、UTF-16 BOM 或 GB18030")
         return list(srt.parse(srt_text))
 
     @staticmethod
-    def __save_srt(file_path: str, srt_data: List[srt.Subtitle]):
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf8",
-                dir=Path(file_path).parent,
-                prefix=".autosub-",
-                suffix=".tmp",
-                delete=False,
-            ) as stream:
-                temporary = stream.name
-                stream.write(srt.compose(srt_data))
-            os.chmod(temporary, SUBTITLE_FILE_MODE)
-            os.replace(temporary, file_path)
-        finally:
-            if temporary and os.path.exists(temporary):
-                os.remove(temporary)
+    def __save_srt(file_path: str, srt_data: list[srt.Subtitle]):
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf8", dir=Path(file_path).parent,
+            prefix=".autosub-", suffix=".tmp", delete_on_close=False,
+        ) as stream:
+            stream.write(srt.compose(srt_data))
+            stream.flush()
+            os.fchmod(stream.fileno(), SUBTITLE_FILE_MODE)
+            os.replace(stream.name, file_path)
 
     @staticmethod
     def _flatten_text(content: str) -> str:
         return " ".join(line.strip() for line in content.splitlines() if line.strip())
 
-    def __merge_srt(self, subtitle_data: List[srt.Subtitle]) -> List[srt.Subtitle]:
+    def __merge_srt(self, subtitle_data: list[srt.Subtitle]) -> list[srt.Subtitle]:
         """将按短句拆分的英文字幕合并为完整句子，便于大模型理解上下文。"""
         subtitle_data = copy.deepcopy(subtitle_data)
-        merged_subtitle: List[srt.Subtitle] = []
+        merged_subtitle: list[srt.Subtitle] = []
         sentence_end = True
 
         for item in subtitle_data:
@@ -734,7 +752,7 @@ class SsdSubtitleTranslate(_PluginBase):
         return merged_subtitle
 
     @staticmethod
-    def __get_video_prefer_audio(video_meta: dict, prefer_lang=None) -> Tuple[bool, Optional[int], Optional[str]]:
+    def __get_video_prefer_audio(video_meta: dict, prefer_lang=None) -> tuple[bool, int | None, str | None]:
         if isinstance(prefer_lang, str) and prefer_lang:
             prefer_langs = {_normalize_lang_code(prefer_lang) or prefer_lang.lower()}
         elif prefer_lang:
@@ -771,7 +789,7 @@ class SsdSubtitleTranslate(_PluginBase):
         prefer_lang=None,
         strict: bool = False,
         only_srt: bool = True,
-    ) -> Tuple[bool, Optional[int], Optional[str]]:
+    ) -> tuple[bool, int | None, str | None]:
         """获取视频内嵌首选字幕，优先级：偏好语言 > 默认轨 > 首个字幕轨。"""
         if isinstance(prefer_lang, str) and prefer_lang:
             prefer_langs = {_normalize_lang_code(prefer_lang) or prefer_lang.lower()}
@@ -819,7 +837,7 @@ class SsdSubtitleTranslate(_PluginBase):
     def __is_noisy_subtitle(content: str) -> bool:
         return any(content.startswith(left) and content.endswith(right) for left, right in NOISY_SUBTITLE_PAIRS)
 
-    def __get_context(self, all_subs: List[srt.Subtitle], target_indices: List[int], is_batch: bool) -> str:
+    def __get_context(self, all_subs: list[srt.Subtitle], target_indices: list[int], is_batch: bool) -> str:
         min_idx = max(0, min(target_indices) - self._context_window)
         max_idx = (
             min(len(all_subs) - 1, max(target_indices) + self._context_window)
@@ -836,10 +854,10 @@ class SsdSubtitleTranslate(_PluginBase):
     def __translate_to_zh(
         self,
         text: str,
-        context: Optional[str] = None,
-        stop_event: Optional[Event] = None,
-        translator: Optional[OpenAi] = None,
-    ) -> Tuple[bool, str]:
+        context: str | None = None,
+        stop_event: Event | None = None,
+        translator: OpenAi | None = None,
+    ) -> tuple[bool, str]:
         active_event = stop_event or self._event
         active_translator = translator if translator is not None else self._openai
         if active_event.is_set():
@@ -856,12 +874,12 @@ class SsdSubtitleTranslate(_PluginBase):
 
     def __process_items(
         self,
-        all_subs: List[srt.Subtitle],
+        all_subs: list[srt.Subtitle],
         start_idx: int,
-        items: List[srt.Subtitle],
-        stop_event: Optional[Event] = None,
-        translator: Optional[OpenAi] = None,
-    ) -> List[srt.Subtitle]:
+        items: list[srt.Subtitle],
+        stop_event: Event | None = None,
+        translator: OpenAi | None = None,
+    ) -> list[srt.Subtitle]:
         if self._enable_batch and len(items) > 1:
             return self.__process_batch(all_subs, start_idx, items, stop_event=stop_event, translator=translator)
         return [
@@ -871,39 +889,37 @@ class SsdSubtitleTranslate(_PluginBase):
 
     def __process_batch(
         self,
-        all_subs: List[srt.Subtitle],
+        all_subs: list[srt.Subtitle],
         start_idx: int,
-        batch: List[srt.Subtitle],
-        stop_event: Optional[Event] = None,
-        translator: Optional[OpenAi] = None,
-    ) -> List[srt.Subtitle]:
+        batch: list[srt.Subtitle],
+        stop_event: Event | None = None,
+        translator: OpenAi | None = None,
+    ) -> list[srt.Subtitle]:
         indices = list(range(start_idx, start_idx + len(batch)))
         context = self.__get_context(all_subs, indices, is_batch=True) if self._context_window > 0 else None
         flattened_lines = [self._flatten_text(item.content) for item in batch]
         batch_text = "\n".join(flattened_lines)
 
-        try:
-            ret, result = self.__translate_to_zh(
-                batch_text,
-                context,
-                stop_event=stop_event,
-                translator=translator,
-            )
-            if not ret:
-                raise RuntimeError(result)
+        ret, result = self.__translate_to_zh(
+            batch_text,
+            context,
+            stop_event=stop_event,
+            translator=translator,
+        )
+        if not ret:
+            raise RuntimeError(result)
 
+        try:
             translated = [line.strip() for line in result.splitlines() if line.strip()]
             if len(translated) != len(batch):
                 raise ValueError(f"批次行数不匹配 {len(translated)}/{len(batch)}")
 
-            for item, trans in zip(batch, translated):
+            for item, trans in zip(batch, translated, strict=True):
                 item.content = f"{trans}\n{item.content}"
             self._stats["batch_success"] += len(batch)
             return batch
-        except UserInterruptException:
-            raise
-        except Exception as err:
-            logger.warning(f"批次翻译失败（{err}），降级为逐条翻译")
+        except ValueError as err:
+            logger.warning(f"批次译文行数不匹配（{err}），降级为逐条翻译")
             self._stats["batch_fail"] += 1
             return [
                 self.__process_single(all_subs, start_idx + offset, item, stop_event=stop_event, translator=translator)
@@ -912,11 +928,11 @@ class SsdSubtitleTranslate(_PluginBase):
 
     def __process_single(
         self,
-        all_subs: List[srt.Subtitle],
+        all_subs: list[srt.Subtitle],
         idx: int,
         item: srt.Subtitle,
-        stop_event: Optional[Event] = None,
-        translator: Optional[OpenAi] = None,
+        stop_event: Event | None = None,
+        translator: OpenAi | None = None,
     ) -> srt.Subtitle:
         flattened = self._flatten_text(item.content)
         if not flattened:
@@ -932,7 +948,7 @@ class SsdSubtitleTranslate(_PluginBase):
             item.content = f"{trans}\n{item.content}"
             self._stats["line_fallback"] += 1
         else:
-            item.content = f"[翻译失败]\n{item.content}"
+            raise RuntimeError(f"字幕翻译失败：{trans}")
         return item
 
     def __translate_zh_subtitle(
@@ -940,8 +956,8 @@ class SsdSubtitleTranslate(_PluginBase):
         source_lang: str,
         source_subtitle: str,
         dest_subtitle: str,
-        stop_event: Optional[Event] = None,
-        translator: Optional[OpenAi] = None,
+        stop_event: Event | None = None,
+        translator: OpenAi | None = None,
     ):
         self._stats = {"total": 0, "batch_success": 0, "batch_fail": 0, "line_fallback": 0}
         subs = self.__load_srt(source_subtitle)
@@ -952,12 +968,10 @@ class SsdSubtitleTranslate(_PluginBase):
             valid_subs = subs
 
         if not valid_subs:
-            logger.warning("源字幕为空，写入空字幕文件")
-            self.__save_srt(dest_subtitle, [])
-            return
+            raise ValueError("源字幕为空，不生成或投放字幕")
 
         self._stats["total"] = len(valid_subs)
-        processed: List[srt.Subtitle] = []
+        processed: list[srt.Subtitle] = []
         batch_size = max(1, self._batch_size)
 
         for start_idx in range(0, len(valid_subs), batch_size):
@@ -980,13 +994,26 @@ class SsdSubtitleTranslate(_PluginBase):
             f"批次降级 {self._stats['batch_fail']} 次，单条翻译 {self._stats['line_fallback']} 条"
         )
 
+    def __subtitle_files(self, video_file: str) -> tuple[str, ...]:
+        video = Path(video_file)
+        prefix = f"{video.stem}."
+        candidates = []
+        with os.scandir(video.parent) as entries:
+            for entry in entries:
+                if not entry.name.startswith(prefix) or Path(entry.name).suffix.lower() not in ALL_SUBTITLE_EXTENSIONS:
+                    continue
+                if entry.is_file() and Path(entry.path).resolve().is_relative_to(self._source_directory.resolve()):
+                    candidates.append(entry.name)
+        return tuple(sorted(candidates))
+
     @staticmethod
     def __external_subtitle_exists(
         video_file: str,
+        subtitle_files: tuple[str, ...],
         prefer_langs=None,
         only_srt: bool = False,
         strict: bool = True,
-    ) -> Tuple[bool, Optional[str], Optional[str]]:
+    ) -> tuple[bool, str | None, str | None]:
         """查找源视频同目录下的外挂字幕，仅依据文件名语言标记匹配。"""
         video_dir, video_basename = os.path.split(video_file)
         video_stem, _ = os.path.splitext(video_basename)
@@ -1000,7 +1027,7 @@ class SsdSubtitleTranslate(_PluginBase):
 
         subtitle_extensions = {".srt"} if only_srt else ALL_SUBTITLE_EXTENSIONS
 
-        def parse_lang(props: str) -> Optional[str]:
+        def parse_lang(props: str) -> str | None:
             if not props:
                 return None
             parts = props.split(".")
@@ -1016,7 +1043,7 @@ class SsdSubtitleTranslate(_PluginBase):
         fallback_file = None
         prefix = f"{video_stem}."
 
-        for filename in sorted(os.listdir(video_dir)):
+        for filename in subtitle_files:
             if not filename.startswith(prefix):
                 continue
             _, ext = os.path.splitext(filename)
@@ -1041,7 +1068,7 @@ class SsdSubtitleTranslate(_PluginBase):
             return True, fallback_lang, fallback_file
         return False, None, None
 
-    def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
+    def get_form(self) -> tuple[list[dict], dict[str, Any]]:
         """拼装插件配置页面与默认配置。"""
         return [
             {
@@ -1490,11 +1517,11 @@ class SsdSubtitleTranslate(_PluginBase):
             "batch_size": 10,
         }
 
-    def get_api(self) -> List[Dict[str, Any]]:
+    def get_api(self) -> list[dict[str, Any]]:
         return []
 
-    def get_page(self) -> List[dict]:
-        tasks: Dict[str, TaskItem] = self.load_tasks()
+    def get_page(self) -> list[dict]:
+        tasks: dict[str, TaskItem] = self.load_tasks()
         sorted_tasks = sorted(tasks.items(), key=lambda x: x[1].add_time, reverse=True)
 
         status_classes = {
@@ -1571,28 +1598,34 @@ class SsdSubtitleTranslate(_PluginBase):
         ]
 
     @staticmethod
-    def get_command() -> List[Dict[str, Any]]:
+    def get_command() -> list[dict[str, Any]]:
         return []
 
     def get_state(self) -> bool:
         return self._running
 
     def stop_service(self):
-        old_event = self._event
-        old_thread = self._consumer_thread
-        old_queue = self._task_queue
-        old_translator = self._openai
+        with self._tasks_lock:
+            old_event = self._event
+            old_thread = self._consumer_thread
+            old_queue = self._task_queue
+            old_translator = self._openai
 
-        # 立即解绑旧代际对象，避免重载后的新队列或新事件被尚未退出的旧线程复用。
-        self._running = False
-        self._consumer_thread = None
-        self._task_queue = None
-        self._current_processing_task = None
-        self._openai = None
-        self._event = Event()
-
-        if old_event is not None:
+            self._running = False
+            self._consumer_thread = None
+            self._task_queue = None
+            self._current_processing_task = None
+            self._openai = None
+            self._event = Event()
+            self._pending_tasks.clear()
             old_event.set()
+
+            if self._tasks is not None:
+                for task in self._tasks.values():
+                    if task.status in (TaskStatus.PENDING, TaskStatus.IN_PROGRESS):
+                        task.status = TaskStatus.FAILED
+                        task.complete_time = datetime.now()
+                self.save_tasks()
 
         if old_queue is not None:
             while True:
@@ -1609,14 +1642,6 @@ class SsdSubtitleTranslate(_PluginBase):
             if old_thread.is_alive():
                 logger.warning("旧任务线程仍在等待外部请求返回，已脱离当前服务并将自行退出")
         elif old_thread is None and old_translator is not None:
-            # 消费线程未启动时直接释放翻译客户端；已启动的线程会在其 finally 中自行关闭。
             old_translator.close()
-
-        if self._tasks is not None:
-            for task in self._tasks.values():
-                if task.status in (TaskStatus.PENDING, TaskStatus.IN_PROGRESS):
-                    task.status = TaskStatus.FAILED
-                    task.complete_time = datetime.now()
-            self.save_tasks()
 
         logger.info("双语译幕服务已停止")
